@@ -1,0 +1,72 @@
+name: Verify and publish existing releases
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/distribution.yml"]
+permissions:
+  contents: write
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name='ttn-activity-export'
+          latest='v0.6.10'
+          manifest={'v0.6.10': [{}, {'TTN-Activity-Export-Windows-0.6.10.zip': 'sha256:110c39a6dcdd93d1d8c9302833c4dc2c0a9f66b7e037b1b2aefeda4b12bb76d3', 'TTN-Activity-Export-Windows-0.6.10.zip.sha256': 'sha256:0777b8b55df74dbe5443d62aef218f400f7dd040ec8737f186c4d4ca96044491'}], 'v0.6.9': [{}, {'TTN-Activity-Export-Windows-0.6.9.zip': 'sha256:383619343aaecdd4845090b49c4b2f506fec258af679241a61544659f1c471a6', 'TTN-Activity-Export-Windows-0.6.9.zip.sha256': 'sha256:4ef447b1ddc0858d865f385a7d17e060439e2e58816b5da6c02c120759c2e055'}], 'v0.6.8': [{}, {'TTN-Activity-Export-Windows-0.6.8.zip': 'sha256:14124f491b5104bbc4798b88b41ffb44ada1319400530e26f922b6319388c333', 'TTN-Activity-Export-Windows-0.6.8.zip.sha256': 'sha256:61efb8b586685f16ef4c670f78102aa4d8ce8bc190024fbe2c423316a43a7e85'}], 'v0.5.0-preview': [{}, {'TTN-Garmin-Export-v0.5.0-preview-Windows-Starter.zip': 'sha256:ac8524fcdaf448dafdb247b863c64299b28b317073e59646a34d91e01dc01ba9', 'TTN-Garmin-Export-v0.5.0-preview-Windows-Starter.zip.sha256': 'sha256:bf13cba6ebcf8a14f6acf7767af5f9aafa81253aa99da4a9c383c926ab89f5e1'}]}
+          import os,hashlib,subprocess,json,time,pathlib,tempfile
+          def call(*args,**kw):
+           return subprocess.check_output(args,**kw)
+          def api(path):
+           return json.loads(call('gh','api',path))
+          def git(*args):
+           return call('git',*args).decode().strip()
+          def releases(repo):
+           return api('repos/'+repo+'/releases?per_page=100')
+          dest=os.environ['GITHUB_REPOSITORY']
+          assert dest=='starbase64/'+name+'-Updates'
+          source='starbase64/'+name
+          items=[x for x in releases(source) if not x['draft']]
+          assert set(i['tag_name'] for i in items)==set(manifest)
+          seen={i['tag_name']:i for i in releases(dest)}
+          git('config','user.name','github-actions[bot]')
+          git('config','user.email','41898282+github-actions[bot]@users.noreply.github.com')
+          head=git('rev-parse','HEAD')
+          for x in reversed(items):
+           tag=x['tag_name']
+           paths,hashes=manifest[tag]
+           print(tag,flush=True)
+           assert {i['name']:i['digest'] for i in x['assets']}==hashes
+           if tag in seen:
+            assert {i['name']:i['digest'] for i in seen[tag]['assets']}==hashes
+            continue
+           commit=head
+           if paths:
+            git('read-tree',head)
+            for fn,contents in paths.items():
+             blob=call('git','hash-object','-w','--stdin',input=contents.encode()).decode().strip()
+             git('update-index','--add','--cacheinfo','100644',blob,fn)
+            commit=git('commit-tree',git('write-tree'),'-p',head,'-m','Update metadata '+tag)
+            git('read-tree',head)
+           with tempfile.TemporaryDirectory() as d:
+            files=[]
+            for a in x['assets']:
+             fn=a['name']
+             assert pathlib.Path(fn).name==fn and '#' not in fn
+             dst=pathlib.Path(d)/fn
+             call('curl','-fsSL','--retry','4','-o',str(dst),'https://github.com/'+source+'/releases/download/'+tag+'/'+fn)
+             with dst.open('rb') as f:assert 'sha256:'+hashlib.file_digest(f,'sha256').hexdigest()==hashes[fn]
+             files.append(str(dst))
+            git('push','origin',commit+':refs/tags/'+tag)
+            notes=pathlib.Path(d)/'notes.md'
+            notes.write_text(x['body'] or '')
+            call('gh','release','create',tag,'--verify-tag','--title',x['name'] or tag,'--notes-file',str(notes),'--latest='+str(tag==latest).lower(),*(['--prerelease'] if x['prerelease'] else []),*files)
+            time.sleep(2)
+          result=releases(dest)
+          assert len(result)==len(items)
+          for i in result:
+           assert manifest[i['tag_name']][1]=={a['name']:a['digest'] for a in i['assets']}
+          assert api('repos/'+dest+'/releases/latest')['tag_name']==latest
